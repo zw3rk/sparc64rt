@@ -61,7 +61,7 @@ $(OBJ_DIR)/%.o: src/%.S Makefile $(shell find src include -name '*.h')
 $(BUILD_DIR):
 	mkdir -p $@
 
-check: build check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-ppoll-sig check-delay check-windows check-proc-exe check-quiescence ## Build plus all Phase 0 gates
+check: build check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-ppoll-sig check-delay check-windows check-proc-exe check-quiescence check-snapshots ## Build plus all Phase 0 gates
 
 check-line-limits: ## Fail if any src/include/tests .c/.h/.S exceeds 900 lines
 	@dirs="src"; test -d include && dirs="$$dirs include"; test -d tests && dirs="$$dirs tests"; \
@@ -261,3 +261,8 @@ check-delay: $(PPOLL_SIG_OBJS) ## Run native JMPL/RETURN faults and nested trans
 	./$(BUILD_DIR)/test_delay
 
 test: check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-r3 check-r4 check-r3-darwin check-r7 check-r1316 check-ppoll-sig ## Host-side gates with -Werror (no cross toolchain needed)
+
+.PHONY: check-snapshots
+check-snapshots: $(PPOLL_SIG_OBJS) ## Check heap-tail operations and seekable proc snapshots
+	$(PPOLL_SIG_CC) tests/test_snapshots.c $(PPOLL_SIG_OBJS) -o $(BUILD_DIR)/test_snapshots
+	./$(BUILD_DIR)/test_snapshots

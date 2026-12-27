@@ -470,10 +470,6 @@ long sparc64_sysmem_munmap(void *context, uint64_t addr, uint64_t len)
     if (g->dbt != NULL) {
         sparc64_dbt_invalidate(g->dbt, base, size);
     }
-    if (base >= g->brk_base && base < g->brk_cur &&
-        base + size >= g->brk_cur) {
-        g->brk_cur = base;
-    }
     /* RC-U4: an unmapped file range must not linger in the registry,
      * or a later truncate would BUS or restore the wrong addresses. */
     sysmem_file_drop_map(g, base, size);
@@ -668,11 +664,6 @@ long sparc64_sysmem_mremap(void *context, uint64_t old_addr,
         if (g->dbt != NULL) {
             sparc64_dbt_invalidate(g->dbt, old_addr, old_len);
         }
-        if (old_addr + new_len >= g->brk_base &&
-            old_addr + new_len < g->brk_cur &&
-            old_addr + old_len >= g->brk_cur) {
-            g->brk_cur = old_addr + new_len;
-        }
         /* RC-U4 #4: trim the tracked coverage to the shrunken length
          * (the dropped tail must not receive truncate updates). */
         sysmem_file_remap_update(g, old_addr, old_len, old_addr,
@@ -816,10 +807,6 @@ long sparc64_sysmem_mremap(void *context, uint64_t old_addr,
             vm64_stxn_abort();
             return -ENOMEM;
         }
-    }
-    if (old_addr != dest && old_addr >= g->brk_base &&
-        old_addr < g->brk_cur && old_addr + old_len >= g->brk_cur) {
-        g->brk_cur = dest + (g->brk_cur - old_addr);
     }
     sysmem_file_snapshot_discard(snap, snap_cap);
     (void)vm64_stxn_commit(dest, new_len);

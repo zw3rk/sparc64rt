@@ -370,7 +370,7 @@ static void t_proc_openat(void)
     }
     t_sysmem.context = g;
 
-    /* Synthetic maps serve a readable pipe with no backing file. */
+    /* Synthetic maps return a seekable snapshot even for an empty VM. */
     fd = sparc64_guest_proc_openat(g, &t_sysmem, "/proc/self/maps",
         O_RDONLY);
     T_CHECK(fd >= 0L);

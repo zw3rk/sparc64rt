@@ -64,7 +64,7 @@ int sparc64_guest_proc_classify(int dirfd, const char *path,
     char *norm_out);
 
 /* openat interception: HANDLED canonical paths return a read-only
- * synthetic fd (pipe) or the reopened exe file, anything else is
+ * seekable snapshot fd or the reopened exe file, anything else is
  * -ENOENT (callers classify first and only invoke this for HANDLED
  * paths). host_flags are translated host O_* bits. */
 long sparc64_guest_proc_openat(void *guest,

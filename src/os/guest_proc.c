@@ -434,53 +434,58 @@ static char *gen_auxv(const sparc64_guest_proc_t *proc, size_t *len_out)
 
 /* ---- Synthetic fds ------------------------------------------------------ */
 
-/* Fill a pipe with content and hand the read end to the guest;
- * write-end close failures still hand over what was written. */
-static long pipe_content(const void *data, size_t len, int host_flags)
+/* Use distinct file descriptions so the guest starts at offset zero and
+ * cannot write. Remove the name before storing any guest data. */
+static long snapshot_content(const void *data, size_t len, int host_flags)
 {
-    int fds[2] = { -1, -1 };
-#if defined(__linux__) && defined(O_CLOEXEC)
-    if (pipe2(fds, ((host_flags & O_CLOEXEC) != 0) ? O_CLOEXEC : 0) != 0) {
+    char path[] = "/tmp/sparc64rt-proc-XXXXXX";
+    int writer = mkostemp(path, O_CLOEXEC);
+    int reader = -1;
+    int error = 0;
+    struct stat wstat, rstat;
+    size_t done = 0;
+
+    if (writer < 0) {
         return -(long)errno;
     }
-    if ((host_flags & O_NONBLOCK) != 0) {
-        (void)fcntl(fds[0], F_SETFL, O_NONBLOCK);
-    }
-#else
-    /* macOS has no pipe2(2): the compat shim applies CLOEXEC and
-     * NONBLOCK itself, so nothing more to set here. */
-    {
-        int rc = rt_darwin_pipe2(fds,
-            host_flags & (O_CLOEXEC | O_NONBLOCK));
-        if (rc != 0) {
-            return (long)rc;
+    if (fchmod(writer, S_IRUSR) < 0) {
+        error = errno;
+    } else {
+        reader = open(path, O_RDONLY | O_NOFOLLOW |
+            (host_flags & (O_CLOEXEC | O_NONBLOCK | O_PATH)));
+        if (reader < 0) {
+            error = errno;
         }
     }
-#endif
-    if (len != 0U) {
-        size_t done = 0;
-        while (done < len) {
-            ssize_t got = write(fds[1], (const char *)data + done,
-                len - done);
-            if (got < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                break;
-            }
-            if (got == 0) {
-                break;
-            }
-            done += (size_t)got;
-        }
-        if (done != len) {
-            (void)close(fds[0]);
-            (void)close(fds[1]);
-            return -EIO;
+    if (unlink(path) < 0 && error == 0) {
+        error = errno;
+    }
+    if (error == 0) {
+        if (fstat(writer, &wstat) < 0 || fstat(reader, &rstat) < 0) {
+            error = errno;
+        } else if (wstat.st_dev != rstat.st_dev || wstat.st_ino != rstat.st_ino ||
+            wstat.st_nlink != 0) {
+            error = EIO;
         }
     }
-    (void)close(fds[1]);
-    return (long)fds[0];
+    while (error == 0 && done < len) {
+        ssize_t n = write(writer, (const char *)data + done, len - done);
+        if (n > 0) {
+            done += (size_t)n;
+        } else if (n == 0 || errno != EINTR) {
+            error = n == 0 ? EIO : errno;
+        }
+    }
+    if (close(writer) < 0 && error == 0) {
+        error = errno;
+    }
+    if (error != 0) {
+        if (reader >= 0) {
+            (void)close(reader);
+        }
+        return -(long)error;
+    }
+    return reader;
 }
 
 /* ---- Canonical /proc classification (S64-R13-1/2) -------------------------
@@ -759,7 +764,7 @@ long sparc64_guest_proc_openat(void *guest,
         if (proc == NULL || proc->cmdline == NULL) {
             return -ENOENT;
         }
-        return pipe_content(proc->cmdline, proc->cmdline_len, host_flags);
+        return snapshot_content(proc->cmdline, proc->cmdline_len, host_flags);
     }
     if (strcmp(path, "/proc/self/auxv") == 0) {
         size_t len = 0;
@@ -768,7 +773,7 @@ long sparc64_guest_proc_openat(void *guest,
         if (buf == NULL) {
             return -ENOENT;
         }
-        rc = pipe_content(buf, len, host_flags);
+        rc = snapshot_content(buf, len, host_flags);
         free(buf);
         return rc;
     }
@@ -779,7 +784,7 @@ long sparc64_guest_proc_openat(void *guest,
         if (buf == NULL) {
             return -ENOENT;
         }
-        rc = pipe_content(buf, len, host_flags);
+        rc = snapshot_content(buf, len, host_flags);
         free(buf);
         return rc;
     }
@@ -790,7 +795,7 @@ long sparc64_guest_proc_openat(void *guest,
         if (buf == NULL) {
             return -ENOENT;
         }
-        rc = pipe_content(buf, len, host_flags);
+        rc = snapshot_content(buf, len, host_flags);
         free(buf);
         return rc;
     }
