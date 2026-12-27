@@ -27,6 +27,9 @@
  * frames. A new thread starts with no outstanding images; the parent
  * flushes its windows to the stack before the child context is copied. */
 static _Thread_local uint64_t interp_winfile[SPARC64_NWINDOWS][16];
+/* Outputs survive a pop for reuse by SAVE, even when the L/I image
+ * is invalid. They never enter the ABI's 128-byte stack image. */
+static _Thread_local uint64_t interp_winout[SPARC64_NWINDOWS][8];
 /* Home stack pointer per window: interp_winsp[w] is the %sp of the frame
  * whose L/I image sits in interp_winfile[w] (0 when w was never stashed,
  * e.g. fresh windows at the depth-8 boundary). Maintained on every stash
@@ -39,6 +42,14 @@ static _Thread_local uint64_t interp_winsp[SPARC64_NWINDOWS];
  * validity, never the saturating cansave/canrestore counters. Phase 4
  * fork must copy this beside winfile. */
 static _Thread_local bool win_valid[SPARC64_NWINDOWS];
+
+/* A new guest image must not inherit any previous register contents. */
+void sparc64_win_reset(void)
+{
+    sparc64_win_invalidate_all();
+    memset(interp_winout, 0, sizeof interp_winout);
+    memset(interp_winfile, 0, sizeof interp_winfile);
+}
 
 /* Fresh-process init is lazy: sparc64_ctx_init() zeroes the counters, and
  * the first SAVE/RESTORE arms CANSAVE = NWINDOWS - 1. The pattern only
@@ -140,15 +151,25 @@ static bool win_fill_from(sparc64_cpu_t *cpu, const sparc64_mem_ops_t *mem,
     return true;
 }
 
+/* Keep the popped register contents, but only a caller left by SAVE
+ * has a live stack frame that can subsequently be spilled. */
+static void win_stash(const sparc64_cpu_t *cpu, bool outstanding)
+{
+    unsigned w = cpu->cwp;
+    memcpy(interp_winout[w], &cpu->r[SPARC64_O0], sizeof interp_winout[w]);
+    memcpy(interp_winfile[w], &cpu->r[SPARC64_L0], sizeof interp_winfile[w]);
+    interp_winsp[w] = cpu->r[SPARC64_SP];
+    win_valid[w] = outstanding;
+}
+
 bool sparc64_win_save(sparc64_cpu_t *cpu, const sparc64_mem_ops_t *mem,
     void *mc, uint64_t sum, unsigned rd, sparc64_step_result_t *res,
     uint64_t pc)
 {
     unsigned tgt;
     unsigned i;
-    uint64_t old_o[8];
     win_lazy_init(cpu);
-    tgt = (cpu->cwp + SPARC64_NWINDOWS - 1U) % SPARC64_NWINDOWS;
+    tgt = (cpu->cwp + 1U) % SPARC64_NWINDOWS;
     if (win_valid[tgt]) {
         /* Reuse of a window holding an outstanding frame: preserve it in
          * its own home slot first (valid implies outstanding, and the
@@ -163,19 +184,11 @@ bool sparc64_win_save(sparc64_cpu_t *cpu, const sparc64_mem_ops_t *mem,
     if (cpu->cansave == 0U) {
         cpu->cansave = 1U;
     }
+    win_stash(cpu, true);
     for (i = 0; i < 8U; i++) {
-        old_o[i] = sparc64_rreg(cpu, SPARC64_O0 + i);
-    }
-    for (i = 0; i < 8U; i++) {
-        interp_winfile[cpu->cwp][i] = sparc64_rreg(cpu, SPARC64_L0 + i);
-        interp_winfile[cpu->cwp][8U + i] =
-            sparc64_rreg(cpu, SPARC64_I0 + i);
-    }
-    interp_winsp[cpu->cwp] = sparc64_rreg(cpu, SPARC64_SP);
-    win_valid[cpu->cwp] = true;
-    for (i = 0; i < 8U; i++) {
-        sparc64_wreg(cpu, SPARC64_I0 + i, old_o[i]);
+        sparc64_wreg(cpu, SPARC64_I0 + i, interp_winout[cpu->cwp][i]);
         sparc64_wreg(cpu, SPARC64_L0 + i, interp_winfile[tgt][i]);
+        sparc64_wreg(cpu, SPARC64_O0 + i, interp_winout[tgt][i]);
     }
     cpu->cwp = tgt;
     cpu->cansave--;
@@ -192,23 +205,9 @@ bool sparc64_win_restore(sparc64_cpu_t *cpu, const sparc64_mem_ops_t *mem,
 {
     unsigned tgt;
     unsigned i;
-    uint64_t old_i[8];
-    uint64_t post_sp;
+    uint64_t post_sp = sparc64_rreg(cpu, SPARC64_FP);
     win_lazy_init(cpu);
-    tgt = (cpu->cwp + 1U) % SPARC64_NWINDOWS;
-    for (i = 0; i < 8U; i++) {
-        old_i[i] = sparc64_rreg(cpu, SPARC64_I0 + i);
-    }
-    post_sp = old_i[6];
-    for (i = 0; i < 8U; i++) {
-        interp_winfile[cpu->cwp][i] = sparc64_rreg(cpu, SPARC64_L0 + i);
-        interp_winfile[cpu->cwp][8U + i] =
-            sparc64_rreg(cpu, SPARC64_I0 + i);
-    }
-    interp_winsp[cpu->cwp] = sparc64_rreg(cpu, SPARC64_SP);
-    /* The switched-out frame dies with this pop: its window copy must not
-     * be mistaken for an outstanding image by a later reuse or flush. */
-    win_valid[cpu->cwp] = false;
+    tgt = (cpu->cwp + SPARC64_NWINDOWS - 1U) % SPARC64_NWINDOWS;
     if (!win_valid[tgt]) {
         /* The target holds nothing usable (fresh, evicted, or longjmp-
          * invalidated): refill it from its home slot. */
@@ -222,8 +221,9 @@ bool sparc64_win_restore(sparc64_cpu_t *cpu, const sparc64_mem_ops_t *mem,
             cpu->canrestore = 1U;
         }
     }
+    win_stash(cpu, false);
     for (i = 0; i < 8U; i++) {
-        sparc64_wreg(cpu, SPARC64_O0 + i, old_i[i]);
+        sparc64_wreg(cpu, SPARC64_O0 + i, sparc64_rreg(cpu, SPARC64_I0 + i));
         sparc64_wreg(cpu, SPARC64_L0 + i, interp_winfile[tgt][i]);
         sparc64_wreg(cpu, SPARC64_I0 + i, interp_winfile[tgt][8U + i]);
     }
@@ -820,5 +820,6 @@ sparc64_step_result_t sparc64_exec_shift(sparc64_cpu_t *cpu, uint64_t pc,
 
 /* Lane P5: DBT fast-path window bases; spill/fill stay on the slow path. */
 uint64_t *sparc64_win_file_base(void) { return &interp_winfile[0][0]; }
+uint64_t *sparc64_win_out_base(void) { return &interp_winout[0][0]; }
 uint64_t *sparc64_win_sp_base(void) { return &interp_winsp[0]; }
 bool *sparc64_win_valid_base(void) { return &win_valid[0]; }

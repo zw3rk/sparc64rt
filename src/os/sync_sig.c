@@ -14,7 +14,7 @@
  * Oracle ground truth (qemu-sparc64, experiments/E04 + L4a probes):
  * - Handler entry (SA_SIGINFO): %o0 = signo, %o1 == %o2 == base+0xC0
  *   (&info both), %o7 = restorer, biased %sp, pc/npc = handler/+4.
- * - tstate = (ccr << 32) | (asi << 24) | 0x1200 | ((7 - cwp) & 7);
+ * - tstate = (ccr << 32) | (asi << 24) | 0x1200 | ((7 + cwp) & 7);
  *   asi defaults to 0x82 (PRIMARY_NOFAULT); tpc/tnpc name the
  *   interrupted pc/npc; y and PT_REGS_MAGIC carried verbatim.
  * - Register windows are flushed before capture (win_flush_all); the
@@ -618,7 +618,7 @@ int sparc64_sync_sig_deliver(sparc64_ctx_t *ctx,
     asi = (ctx->asi != 0U) ? (uint64_t)ctx->asi : UINT64_C(0x82);
     tstate = ((ctx->ccr & UINT64_C(0xff)) << 32) |
         ((asi & UINT64_C(0xff)) << 24) | UINT64_C(0x1200) |
-        ((UINT64_C(7) - (uint64_t)(ctx->cwp & 7U)) & UINT64_C(7));
+        ((UINT64_C(7) + (uint64_t)ctx->cwp) & UINT64_C(7));
     put_u64be(&frame[0x1c0], tstate);
     put_u64be(&frame[0x1c8], ctx->pc);
     put_u64be(&frame[0x1d0], ctx->npc);

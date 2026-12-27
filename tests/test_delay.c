@@ -96,10 +96,10 @@ static void dynamic_faults(void)
     assert(r.tval == 0x800000U && r.pc == pc && cpu.pc == pc && cpu.npc == pc + 4U);
     assert(cpu.cwp == 0U && cpu.r[3] == 99U);
     r = native(pc, RETURN, DIV, target, STACK - SPARC64_STACK_BIAS);
-    assert(r.kind == SPARC64_STEP_TRAP && r.tval == DIV && cpu.cwp == 1U);
+    assert(r.kind == SPARC64_STEP_TRAP && r.tval == DIV && cpu.cwp == 7U);
     assert(r.pc == pc + 4U && cpu.pc == r.pc && cpu.npc == target);
     r = native(pc, RETURN, DIV | 0x2003U, target, STACK - SPARC64_STACK_BIAS);
-    assert(r.kind == SPARC64_STEP_CONTINUE && cpu.r[3] == 14U && cpu.cwp == 1U);
+    assert(r.kind == SPARC64_STEP_CONTINUE && cpu.r[3] == 14U && cpu.cwp == 7U);
     assert(cpu.pc == target && cpu.npc == target + 4U);
 }
 

@@ -24,6 +24,7 @@
 
 /* Window-file bases (interp_win.c, Lane P5 accessors). */
 extern uint64_t *sparc64_win_file_base(void);
+extern uint64_t *sparc64_win_out_base(void);
 extern uint64_t *sparc64_win_sp_base(void);
 extern bool *sparc64_win_valid_base(void);
 
@@ -155,7 +156,7 @@ bool sparc64_fast_alu(sparc64_emit_ctx_t *ec, const sparc64_dec_t *d)
  * and EPC are free temporaries. */
 
 /* Compute winfile window address: xdst = base + (xidx << shift). The
- * base is a process-global host pointer (not ctx-relative), so the
+ * base is a thread-local host pointer (not ctx-relative), so the
  * immediate materialization stays; the index scale folds into one
  * shifted-register add (two helper calls, not four). */
 static void f_win_addr(sparc64_dbt_buf_t *b, unsigned xdst, uint64_t base,
@@ -193,14 +194,11 @@ bool sparc64_fast_win(sparc64_emit_ctx_t *ec, const sparc64_dec_t *d,
     e_src2(b, ES1, d);
     sb_add_reg(b, true, false, ES0, ES0, ES1);
     sb_ldst_imm(b, true, false, ES1, ECTX, 0x250U);
-    if (is_save) {
-        sb_add_imm12(b, ERSN, ES1, 7U);
-    } else {
-        sb_add_imm12(b, ERSN, ES1, 1U);
-    }
+    /* V9 SAVE advances CWP, RESTORE backs up modulo eight. */
+    sb_add_imm12(b, ERSN, ES1, is_save ? 1U : SPARC64_NWINDOWS - 1U);
     sb_ubfm(b, false, ERSN, ERSN, 0U, 2U);
     /* Hoisted window bases (Lane P13-5): the frozen cpu.h exposes no
-     * ctx-relative winfile field, so the process-global bases still
+     * ctx-relative winfile field, so the thread-local bases still
      * materialize absolutely, but once each per SAVE/RESTORE (ES5 =
      * file, EPC = valid; sp is used once) instead of per use. */
     sb_mov_imm64(b, ES5,
@@ -258,10 +256,20 @@ bool sparc64_fast_win(sparc64_emit_ctx_t *ec, const sparc64_dec_t *d,
         sb_add_reg(b, true, false, ES4, EPC, ES1);
         sb_mov_imm32(b, ES2, is_save ? 1U : 0U);
         f_strb(b, ES2, ES4);
+        /* Keep O separately from the L/I stack image on both rotations.
+         * EPC is free after the last validity access. */
+        sb_mov_imm64(b, EPC, (uint64_t)(uintptr_t)sparc64_win_out_base());
+        sb_add_lsl(b, ES4, EPC, ES1, 6U);
+        f_move4(b, ES4, 0U, ECTX, 8U);
+        f_move4(b, ES4, 4U, ECTX, 12U);
         if (is_save) {
             /* I = old O (two batches, regs stay distinct). */
             f_move4(b, ECTX, 24U, ECTX, 8U);
             f_move4(b, ECTX, 28U, ECTX, 12U);
+            /* Reload the callee outputs only after forwarding old O. */
+            sb_add_lsl(b, ES4, EPC, ERSN, 6U);
+            f_move4(b, ECTX, 8U, ES4, 0U);
+            f_move4(b, ECTX, 12U, ES4, 4U);
             /* L = winfile[tgt]. */
             sb_add_lsl(b, ES4, ES5, ERSN, 7U);
             for (i = 0U; i < 8U; i += 2U) {

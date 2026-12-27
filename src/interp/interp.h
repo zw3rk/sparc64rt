@@ -212,6 +212,8 @@ bool sparc64_win_flush_all(sparc64_cpu_t *cpu, const sparc64_mem_ops_t *mem,
 bool sparc64_win_flush_callers(sparc64_cpu_t *cpu,
     const sparc64_mem_ops_t *mem, void *mc, sparc64_step_result_t *res,
     uint64_t pc);
+/* Reset the backing registers on process startup and exec. */
+void sparc64_win_reset(void);
 /* Invalidate-all (interp_win.c): drop every cached image (longjmp-trap
  * helper, see above). */
 void sparc64_win_invalidate_all(void);

@@ -90,7 +90,7 @@
 
 /* tstate construction (E04 + CCR multi-setting probes under qemu-sparc64):
  * CCR in bits 39:32, fixed PSTATE/ASI 0x82001200, and the CWP field
- * (7 - cwp) & 7 (leaf 7, one SAVE outstanding 0). */
+ * (7 + cwp) & 7 (leaf 7, one SAVE outstanding 0). */
 #define SPARC64_TSTATE_FIXED UINT64_C(0x82001200)
 
 /* ---- Extended synchronous-signal state (src/os/sync_sig.c) ------------- */

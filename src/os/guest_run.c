@@ -595,6 +595,7 @@ int sparc64_guest_run_full(const char *path, int image_fd,
         (void)close(fd);
         fd = -1;
     }
+    sparc64_win_reset();
     sparc64_ctx_init(&ctx, start_entry);
     ctx.r[SPARC64_SP] = sp;
     /* Fresh windows (E01): CWP 0, no invalid windows, so the first
@@ -736,7 +737,7 @@ int sparc64_guest_exec_image(guest_state_t *g, sparc64_ctx_t *ctx,
     }
     vm64_code_epoch_bump();
     sparc64_tlb_init();
-    sparc64_win_invalidate_all();
+    sparc64_win_reset();
     sparc64_ctx_init(ctx, start_entry);
     ctx->r[SPARC64_SP] = sp;
     /* Fresh windows (E01): CWP 0, no invalid windows, so the first

@@ -11,7 +11,7 @@
  *
  * Method: two sparc64_ctx_t copies (interp side / dbt side) share the one
  * guest mapping through the same sparc64_mem_ops_t. Each iteration steps
- * both engines once and compares r[32]/pc/npc/ccr. SYSCALL stops run the
+ * both engines once and compares r[32]/pc/npc/ccr/cwp. SYSCALL stops run the
  * caller-supplied handler exactly once on the interp copy and mirror the
  * result into the dbt copy. Atomic RMW (LDSTUB/SWAP/CASA/CASXA) uses a
  * snapshot/restore sandwich so both engines read identical pre-state.
@@ -69,6 +69,7 @@ int sparc64_difftest_cmp(const sparc64_ctx_t *a, const sparc64_ctx_t *b,
     (void)difftest_cmp_u64("pc", a->pc, b->pc, step_pc, &n);
     (void)difftest_cmp_u64("npc", a->npc, b->npc, step_pc, &n);
     (void)difftest_cmp_u64("ccr", a->ccr, b->ccr, step_pc, &n);
+    (void)difftest_cmp_u64("cwp", a->cwp, b->cwp, step_pc, &n);
     return n;
 }
 

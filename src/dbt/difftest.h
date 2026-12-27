@@ -10,7 +10,7 @@
  * and the DBT engine (lane L2b) in lockstep from the same loaded guest
  * and compares the user-visible state after every instruction.
  *
- * Compared state: r[32], pc, npc, ccr (SPEC 2.1 integer user state).
+ * Compared state: r[32], pc, npc, ccr, cwp (SPEC 2.1 integer user state).
  * Guest memory — including the spilled window save areas — is shared:
  * both step-copies run over the same sparc64_mem_ops_t mapping, so
  * memory cannot diverge by construction and only the register views
@@ -101,7 +101,7 @@ int sparc64_difftest_run(const sparc64_difftest_cfg_t *cfg,
 
 /*
  * Compare the user-visible state after one lockstep step (r[32], pc,
- * npc, ccr). Prints one line per differing field and returns the
+ * npc, ccr, cwp). Prints one line per differing field and returns the
  * number of differing fields (0 = agreement).
  */
 int sparc64_difftest_cmp(const sparc64_ctx_t *a, const sparc64_ctx_t *b,
