@@ -50,8 +50,15 @@ int vm64_stxn_register_self(void);
 /* Active worker table (RC-U4 #3): register on worker-thread start
  * (the main thread registers at engine startup), unregister on thread
  * exit; prepare iterates the live slots instead of a hardcoded
- * single-participant slot. All three are idempotent. */
+ * single-participant slot. Registration and exit are idempotent. */
 int vm64_worker_register(void);
+int vm64_worker_register_parked(void);
+/* Handoff boundary: park before dropping the guest lock and resume
+ * only after reacquiring it. Neither call runs in a signal handler. */
+void vm64_worker_park(void);
+void vm64_worker_resume(void);
+void vm64_workers_fork_prepare(void);
+void vm64_workers_fork_finish(bool child);
 void vm64_worker_unregister(void);
 unsigned vm64_worker_live_count(void);
 

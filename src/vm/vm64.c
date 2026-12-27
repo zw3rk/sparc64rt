@@ -15,8 +15,7 @@
  * shared headers, so the coordinator rewires this module to
  * src/os/backend.h and the DBT at merge time).
  *
- * Backend independence: this TU performs no host syscalls. Host
- * operations (map/protect/unmap/ftruncate, worker preemption) arrive
+ * Host operations (map/protect/unmap/ftruncate, worker preemption) arrive
  * as caller-supplied callbacks or via src/vm/vm_file.c; the 6-step
  * Prepare -> Quiesce -> Host-Op -> Commit protocol (section 4.5) is
  * implemented over an injected preempt hook. No guest data page is
@@ -24,11 +23,16 @@
  * machine code and never touches host register x18.
  */
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 
 #include "os/backend.h"
 
@@ -88,13 +92,11 @@ typedef enum {
 } vm64_worker_state_t;
 
 typedef struct {
-    _Atomic unsigned state;
-    _Atomic uint64_t dbt_epoch;
-    /* Platform worker id (tgkill target on Linux, worker-table key on
-     * Darwin); zero marks a free slot the prepare loop skips. Atomic
-     * so register/unregister (table lock) and the lock-free prepare
-     * scan never race on plain storage. */
-    _Atomic uint64_t host_tid;
+    vm64_worker_state_t state;
+    uint64_t dbt_epoch;
+    /* Platform worker id. Zero marks a free slot. The table mutex
+     * protects all three fields, including transitions into DBT. */
+    uint64_t host_tid;
 } vm64_worker_t;
 
 /* Host-operation callback executed in Step 3 (Quiesce held). Returns
@@ -482,104 +484,6 @@ uint64_t vm64_seq_rewind_live(uint64_t pc)
 }
 
 
-/* ---- 6-step Prepare -> Quiesce -> Host-Op -> Commit (section 4.5) ---------
- * Operates on a caller-supplied worker table; the coordinator wires
- * the real thread list and the rt_host_preempt_worker hook at merge.
- * Step 1 parks self BEFORE taking the mutation lock (no A/B deadlock).
- * Step 2 announces g_vm_mutating, bumps peer epochs, and preempts
- * RUNNING_DBT peers via the injected hook. Step 3 runs the host op;
- * on failure it releases everything with ZERO state mutation and
- * returns the negative errno. Steps 4-6 publish state (via the
- * commit callback), invalidate the paired TLB range, and resume. */
-
-typedef struct {
-    _Atomic unsigned mutating;
-    vm64_worker_t *workers;
-    size_t nworkers;
-    size_t self_index;
-    vm64_preempt_fn preempt;
-    void *preempt_ctx;
-} vm64_txn_t;
-
-int vm64_txn_prepare(vm64_txn_t *txn)
-{
-    size_t i;
-    if (txn == NULL || txn->workers == NULL || txn->nworkers == 0u ||
-        txn->self_index >= txn->nworkers) {
-        return -VM64_EFAULT;
-    }
-    /* Step 1: park self first (drop any syscall lease implicitly:
-     * the parked state refuses new leases until resume). */
-    atomic_store_explicit(&txn->workers[txn->self_index].state,
-        (unsigned)VM64_WORKER_PARKED, memory_order_seq_cst);
-    /* Step 2: announce quiescence. (The global mutation lock itself is
-     * owned by the coordinator around this call.) */
-    atomic_store_explicit(&txn->mutating, 1u, memory_order_seq_cst);
-    for (i = 0; i < txn->nworkers; ++i) {
-        unsigned st;
-        uint64_t peer;
-        if (i == txn->self_index) {
-            continue;
-        }
-        /* Free table slots carry host_tid 0 (never a live thread:
-         * the platform ids are nonzero); they hold no DBT state to
-         * preempt, so the scan skips them. Fully populated external
-         * tables behave exactly as before. */
-        peer = atomic_load_explicit(&txn->workers[i].host_tid,
-            memory_order_seq_cst);
-        if (peer == UINT64_C(0)) {
-            continue;
-        }
-        (void)atomic_fetch_add_explicit(&txn->workers[i].dbt_epoch,
-            (uint64_t)1, memory_order_seq_cst);
-        st = atomic_load_explicit(&txn->workers[i].state,
-            memory_order_seq_cst);
-        if (st == (unsigned)VM64_WORKER_RUNNING_DBT &&
-            txn->preempt != NULL) {
-            (void)txn->preempt(peer, txn->preempt_ctx);
-        }
-    }
-    return 0;
-}
-
-/* Step 3: run the host op while all peers are parked. Failure returns
- * the op's negative errno with zero VMA/inode/COW mutation. */
-long vm64_txn_host_op(vm64_txn_t *txn, vm64_host_op_fn op, void *op_ctx)
-{
-    long rc;
-    if (txn == NULL || op == NULL) {
-        return -VM64_EFAULT;
-    }
-    rc = op(op_ctx);
-    if (rc < 0L) {
-        atomic_store_explicit(&txn->mutating, 0u,
-            memory_order_release);
-    }
-    return rc;
-}
-
-/* ---- Lane A2: active-worker txn legs for sysmem_* (RC-U4 #3) -------------
- * The big-lock engine serializes guest execution, but quiescence must
- * address every live thread: the main thread registers at startup and
- * each CLONE_VM worker registers on thread entry (unregistering on
- * exit). The legs below run the section 4.5 core over that table;
- * with zero or one live worker the loop parks self and finds no peers,
- * which is exactly the old nworkers=1/self-0 fast path. Paired-TLB
- * invalidation stays at the sysmem_* call sites (they own the live
- * sparc64_dbt_tlb via src/dbt/mem_sites.h); the commit leg below
- * therefore takes a NULL table, which is a no-op by contract.
- * Fork children inherit the table: stale parent tids never park (the
- * child registers itself on first prepare) and failed preemptions are
- * ignored by contract, so no fork hook is needed. */
-
-/* Main slot plus one per host-thread-backed guest thread. */
-#define VM64_MAX_WORKERS 65u
-
-static vm64_worker_t vm64_workers[VM64_MAX_WORKERS];
-static vm64_txn_t a2_txn;
-static int a2_bound;
-static atomic_flag vm64_table_lock = ATOMIC_FLAG_INIT;
-
 /* Shared address-space code generation (S64-R3-1): every committed
  * mapping change bumps this. Per-thread DBT instances snapshot it
  * across blocking sleeps and full-flush (blocks + IBTC chaining) on
@@ -604,239 +508,282 @@ void vm64_code_epoch_bump(void)
     }
 }
 
-/* Forward declarations of the section 4.5 core (defined below). */
-int vm64_txn_prepare(vm64_txn_t *txn);
-long vm64_txn_host_op(vm64_txn_t *txn, vm64_host_op_fn op, void *op_ctx);
-int vm64_txn_commit(vm64_txn_t *txn, vm64_tlb_entry_t *tlb,
-    uint64_t changed_base, uint64_t changed_len);
+/* ---- Prepare -> Quiesce -> Host-Op -> Commit (section 4.5) --------------
+ * The table mutex protects worker state, membership and the transaction
+ * owner. During quiescence only a peer itself can acknowledge PARKED.
+ * Registration and return to guest execution wait for commit or abort.
+ * No locks are taken from signal handlers: a signal requests preemption,
+ * but the peer acknowledges only at a safe handoff outside guest code. */
+#define VM64_MAX_WORKERS 65u
+#define VM64_EBUSY 16
 
-static void a2_bind(void)
+typedef struct {
+    vm64_worker_t *workers;
+    size_t nworkers;
+    vm64_worker_t *owner;
+    vm64_preempt_fn preempt;
+    void *preempt_ctx;
+} vm64_txn_t;
+
+static vm64_worker_t vm64_workers[VM64_MAX_WORKERS];
+static vm64_txn_t a2_txn = {
+    vm64_workers, VM64_MAX_WORKERS, NULL, vm64_preempt_via_rt_host, NULL
+};
+static _Thread_local vm64_worker_t *self_worker;
+static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t table_changed = PTHREAD_COND_INITIALIZER;
+
+static void wait_for_idle(void)
 {
-    if (a2_bound == 0) {
-        a2_txn.workers = vm64_workers;
-        a2_txn.nworkers = (size_t)VM64_MAX_WORKERS;
-        a2_txn.self_index = 0u;
-        a2_txn.preempt = vm64_preempt_via_rt_host;
-        a2_txn.preempt_ctx = NULL;
-        a2_bound = 1;
+    while (a2_txn.owner != NULL) {
+        (void)pthread_cond_wait(&table_changed, &table_lock);
     }
 }
 
-static void vm64_table_lock_acq(void)
+static void txn_release(vm64_txn_t *txn)
 {
-    while (atomic_flag_test_and_set_explicit(&vm64_table_lock,
-            memory_order_acquire)) {
-    }
+    txn->owner->state = VM64_WORKER_RUNNING_DBT;
+    txn->owner = NULL;
+    /* Parked peers resume themselves only when they actually re-enter
+     * the guest. A peer in a blocking syscall can sleep across commits. */
+    (void)pthread_cond_broadcast(&table_changed);
 }
 
-static void vm64_table_lock_rel(void)
+static bool peers_parked(const vm64_txn_t *txn)
 {
-    atomic_flag_clear_explicit(&vm64_table_lock, memory_order_release);
-}
-
-/* Find the calling thread's slot, claiming a free one when absent.
- * Returns VM64_MAX_WORKERS when the table is full (unreachable in
- * practice: main plus one slot per guest thread). */
-static size_t vm64_find_or_claim_self(uint64_t tid)
-{
-    size_t i;
-    size_t free_slot = (size_t)VM64_MAX_WORKERS;
-    for (i = 0; i < (size_t)VM64_MAX_WORKERS; i++) {
-        uint64_t have = atomic_load_explicit(&vm64_workers[i].host_tid,
-            memory_order_seq_cst);
-        if (have == tid) {
-            atomic_store_explicit(&vm64_workers[i].state,
-                (unsigned)VM64_WORKER_RUNNING_DBT,
-                memory_order_seq_cst);
-            return i;
+    for (size_t i = 0; i < txn->nworkers; ++i) {
+        const vm64_worker_t *w = &txn->workers[i];
+        if (w != txn->owner && w->host_tid != 0u &&
+            w->state != VM64_WORKER_PARKED) {
+            return false;
         }
-        if (free_slot == (size_t)VM64_MAX_WORKERS &&
-            have == UINT64_C(0)) {
-            free_slot = i;
-        }
     }
-    if (free_slot < (size_t)VM64_MAX_WORKERS) {
-        atomic_store_explicit(&vm64_workers[free_slot].host_tid, tid,
-            memory_order_seq_cst);
-        atomic_store_explicit(&vm64_workers[free_slot].state,
-            (unsigned)VM64_WORKER_RUNNING_DBT, memory_order_seq_cst);
-    }
-    return free_slot;
+    return true;
 }
 
-/* Register the calling thread in the quiescence worker table with its
- * platform worker id (tgkill target on Linux, worker-table key on
- * Darwin). Idempotent: re-registering a live thread only marks it
- * running. Called once at engine startup for the thread that runs
- * guest code, and on every CLONE_VM worker-thread entry; without it
- * Step-2 preemption has no live addressee. S64-R3-5: returns 0 on
- * success, -ENOMEM when the backend (id 0) or the vm table is full,
- * so the caller refuses to run guest code unregistered. */
-int vm64_worker_register(void)
+/* Steps 1-2. Called with the table locked. Announce before signalling
+ * so an acknowledging worker cannot re-enter between scan and host op. */
+static int vm64_txn_prepare(vm64_txn_t *txn)
 {
-    uint64_t tid = rt_host_register_self();
-    size_t idx;
-    if (tid == UINT64_C(0)) {
-        return -VM64_ENOMEM;
+    struct timespec deadline;
+    if (txn->owner != NULL || self_worker == NULL ||
+        self_worker->state != VM64_WORKER_RUNNING_DBT) {
+        return -VM64_EBUSY;
     }
-    vm64_table_lock_acq();
-    idx = vm64_find_or_claim_self(tid);
-    vm64_table_lock_rel();
-    if (idx >= (size_t)VM64_MAX_WORKERS) {
-        rt_host_unregister_self();
-        return -VM64_ENOMEM;
+    txn->owner = self_worker;
+    self_worker->state = VM64_WORKER_PARKED;
+    for (size_t i = 0; i < txn->nworkers; ++i) {
+        vm64_worker_t *w = &txn->workers[i];
+        if (w == self_worker || w->host_tid == 0u) {
+            continue;
+        }
+        ++w->dbt_epoch;
+        if (w->state == VM64_WORKER_RUNNING_DBT &&
+            (txn->preempt == NULL ||
+             txn->preempt(w->host_tid, txn->preempt_ctx) != 0)) {
+            txn_release(txn);
+            return -VM64_EBUSY;
+        }
     }
+    if (!peers_parked(txn)) {
+        /* A blocked signal or an outstanding lease cannot stall the
+         * process indefinitely. One deadline covers the entire table. */
+        if (clock_gettime(CLOCK_REALTIME, &deadline) != 0) {
+            txn_release(txn);
+            return -VM64_EFAULT;
+        }
+        ++deadline.tv_sec;
+        do {
+            if (pthread_cond_timedwait(&table_changed, &table_lock,
+                    &deadline) != 0) {
+                txn_release(txn);
+                return -VM64_EBUSY;
+            }
+        } while (!peers_parked(txn));
+    }
+    self_worker->state = VM64_WORKER_MUTATING;
     return 0;
 }
 
-/* Drop the calling thread's quiescence slot (worker-thread exit). The
- * cleared slot resumes as free: commit's PARKED->RUNNING CAS no-ops on
- * it and prepare skips it by its zero tid. Idempotent. S64-R3-5: also
- * releases the backend worker-table slot (Darwin's fixed table leaked
- * one entry per thread lifetime and eventually refused registration);
- * the backend call is idempotent, so unregistering twice is safe. */
-void vm64_worker_unregister(void)
+static bool txn_ready(const vm64_txn_t *txn)
 {
-    uint64_t tid = rt_host_register_self();
-    size_t i;
-    if (tid == UINT64_C(0)) {
-        rt_host_unregister_self();
-        return;
-    }
-    vm64_table_lock_acq();
-    for (i = 0; i < (size_t)VM64_MAX_WORKERS; i++) {
-        uint64_t have = atomic_load_explicit(&vm64_workers[i].host_tid,
-            memory_order_seq_cst);
-        if (have == tid) {
-            atomic_store_explicit(&vm64_workers[i].host_tid,
-                UINT64_C(0), memory_order_seq_cst);
-            atomic_store_explicit(&vm64_workers[i].state,
-                (unsigned)VM64_WORKER_RUNNING_DBT,
-                memory_order_seq_cst);
-            break;
-        }
-    }
-    vm64_table_lock_rel();
-    rt_host_unregister_self();
+    return self_worker != NULL && txn->owner == self_worker &&
+        self_worker->state == VM64_WORKER_MUTATING;
 }
 
-/* Live-slot count for tests and diagnostics. */
-unsigned vm64_worker_live_count(void)
+/* Step 3. A failed prepare must never authorize an op, even if a
+ * caller disregards the return value or a different thread owns it. */
+static long vm64_txn_host_op(vm64_txn_t *txn, vm64_host_op_fn op, void *ctx)
 {
-    size_t i;
-    unsigned n = 0u;
-    vm64_table_lock_acq();
-    for (i = 0; i < (size_t)VM64_MAX_WORKERS; i++) {
-        if (atomic_load_explicit(&vm64_workers[i].host_tid,
-                memory_order_relaxed) != UINT64_C(0)) {
-            n++;
+    long rc;
+    (void)pthread_mutex_lock(&table_lock);
+    if (!txn_ready(txn)) {
+        (void)pthread_mutex_unlock(&table_lock);
+        return -VM64_EFAULT;
+    }
+    (void)pthread_mutex_unlock(&table_lock);
+    rc = op != NULL ? op(ctx) : -VM64_EFAULT;
+    if (rc < 0L) {
+        vm64_stxn_abort();
+    }
+    return rc;
+}
+
+static int vm64_txn_commit(vm64_txn_t *txn, vm64_tlb_entry_t *tlb,
+    uint64_t changed_base, uint64_t changed_len)
+{
+    if (!txn_ready(txn)) {
+        return -VM64_EFAULT;
+    }
+    vm64_tlb_invalidate_range(tlb, changed_base, changed_len);
+    vm64_code_epoch_bump();
+    txn_release(txn);
+    return 0;
+}
+
+/* Register before guest entry. A newly started CLONE_VM worker is
+ * parked until it acquires the guest lock for the first time. */
+static int register_worker(vm64_worker_state_t state)
+{
+    int rc = -VM64_ENOMEM;
+    (void)pthread_mutex_lock(&table_lock);
+    if (self_worker != NULL) {
+        rc = 0;
+    } else {
+        wait_for_idle();
+        for (size_t i = 0; i < VM64_MAX_WORKERS; ++i) {
+            if (vm64_workers[i].host_tid == 0u) {
+                uint64_t tid = rt_host_register_self();
+                if (tid != 0u) {
+                    self_worker = &vm64_workers[i];
+                    self_worker->host_tid = tid;
+                    self_worker->state = state;
+                    rc = 0;
+                }
+                break;
+            }
         }
     }
-    vm64_table_lock_rel();
+    (void)pthread_mutex_unlock(&table_lock);
+    return rc;
+}
+
+int vm64_worker_register(void)
+{
+    return register_worker(VM64_WORKER_RUNNING_DBT);
+}
+
+int vm64_worker_register_parked(void)
+{
+    return register_worker(VM64_WORKER_PARKED);
+}
+
+void vm64_worker_park(void)
+{
+    if (self_worker != NULL) {
+        (void)pthread_mutex_lock(&table_lock);
+        if (self_worker->state == VM64_WORKER_RUNNING_DBT) {
+            self_worker->state = VM64_WORKER_PARKED;
+            (void)pthread_cond_broadcast(&table_changed);
+        }
+        (void)pthread_mutex_unlock(&table_lock);
+    }
+}
+
+void vm64_worker_resume(void)
+{
+    if (self_worker != NULL) {
+        (void)pthread_mutex_lock(&table_lock);
+        wait_for_idle();
+        self_worker->state = VM64_WORKER_RUNNING_DBT;
+        (void)pthread_mutex_unlock(&table_lock);
+    }
+}
+
+void vm64_worker_unregister(void)
+{
+    (void)pthread_mutex_lock(&table_lock);
+    if (self_worker != NULL) {
+        if (txn_ready(&a2_txn)) {
+            txn_release(&a2_txn);
+        }
+        self_worker->host_tid = 0u;
+        self_worker = NULL;
+        (void)pthread_cond_broadcast(&table_changed);
+    }
+    rt_host_unregister_self();
+    (void)pthread_mutex_unlock(&table_lock);
+}
+
+unsigned vm64_worker_live_count(void)
+{
+    unsigned n = 0u;
+    (void)pthread_mutex_lock(&table_lock);
+    for (size_t i = 0; i < VM64_MAX_WORKERS; ++i) {
+        if (vm64_workers[i].host_tid != 0u) {
+            ++n;
+        }
+    }
+    (void)pthread_mutex_unlock(&table_lock);
     return n;
 }
 
-/* Historical startup entry: registers the calling (main) thread. */
+/* The child inherits no live peers. Drop stale host IDs before the
+ * guest fork path re-registers the survivor with its new ID. */
+void vm64_workers_fork_prepare(void)
+{
+    (void)pthread_mutex_lock(&table_lock);
+    wait_for_idle();
+}
+
+void vm64_workers_fork_finish(bool child)
+{
+    if (child) {
+        for (size_t i = 0; i < VM64_MAX_WORKERS; ++i) {
+            vm64_workers[i].host_tid = 0u;
+        }
+        self_worker = NULL;
+    }
+    (void)pthread_mutex_unlock(&table_lock);
+}
+
 int vm64_stxn_register_self(void)
 {
     return vm64_worker_register();
 }
 
-/* Steps 1-2: park self, announce the mutation, preempt live peers.
- * The caller registers on demand, so zero or one live worker takes
- * the same fast path as the old single-participant slot. Returns 0,
- * or -VM64_EFAULT when the table is unusable. */
 int vm64_stxn_prepare(void)
 {
-    uint64_t tid;
-    size_t idx;
-    a2_bind();
-    tid = rt_host_register_self();
-    if (tid == UINT64_C(0)) {
+    int rc;
+    if (self_worker == NULL && vm64_worker_register() != 0) {
         return -VM64_EFAULT;
     }
-    vm64_table_lock_acq();
-    idx = vm64_find_or_claim_self(tid);
-    vm64_table_lock_rel();
-    if (idx >= (size_t)VM64_MAX_WORKERS) {
-        return -VM64_EFAULT;
-    }
-    a2_txn.self_index = idx;
-    return vm64_txn_prepare(&a2_txn);
-}
-
-/* Step 3: run the fallible op; on failure the abort below already
- * released the announcement AND resumed self, so the caller returns the
- * negative errno with zero net mutation. */
-long vm64_stxn_host_op(long (*op)(void *), void *op_ctx)
-{
-    long rc;
-    unsigned expect;
-    a2_bind();
-    if (op == NULL) {
-        return -VM64_EFAULT;
-    }
-    rc = vm64_txn_host_op(&a2_txn, op, op_ctx);
-    if (rc < 0L) {
-        expect = (unsigned)VM64_WORKER_PARKED;
-        (void)atomic_compare_exchange_strong_explicit(
-            &a2_txn.workers[a2_txn.self_index].state, &expect,
-            (unsigned)VM64_WORKER_RUNNING_DBT,
-            memory_order_seq_cst, memory_order_seq_cst);
-    }
+    (void)pthread_mutex_lock(&table_lock);
+    rc = vm64_txn_prepare(&a2_txn);
+    (void)pthread_mutex_unlock(&table_lock);
     return rc;
 }
 
-/* Steps 4-6: the caller published state after Step 3 succeeded; clear
- * the announcement and resume. */
+long vm64_stxn_host_op(long (*op)(void *), void *op_ctx)
+{
+    return vm64_txn_host_op(&a2_txn, op, op_ctx);
+}
+
 int vm64_stxn_commit(uint64_t changed_base, uint64_t changed_len)
 {
-    a2_bind();
-    return vm64_txn_commit(&a2_txn, NULL, changed_base, changed_len);
+    int rc;
+    (void)pthread_mutex_lock(&table_lock);
+    /* sysmem_* owns the live paired TLB and invalidates it in place. */
+    rc = vm64_txn_commit(&a2_txn, NULL, changed_base, changed_len);
+    (void)pthread_mutex_unlock(&table_lock);
+    return rc;
 }
 
-/* Abort leg for failures AFTER a successful host op (e.g. a file fill
- * faulting past the mapping publish): drop the announcement and resume
- * self so the engine keeps running with zero net mutation. */
 void vm64_stxn_abort(void)
 {
-    unsigned expect = (unsigned)VM64_WORKER_PARKED;
-    a2_bind();
-    atomic_store_explicit(&a2_txn.mutating, 0u, memory_order_release);
-    (void)atomic_compare_exchange_strong_explicit(
-        &a2_txn.workers[a2_txn.self_index].state, &expect,
-        (unsigned)VM64_WORKER_RUNNING_DBT,
-        memory_order_seq_cst, memory_order_seq_cst);
-}
-
-/* Steps 4-6: commit callback publishes VMA/inode state (only reached
- * after Step 3 succeeded), the paired TLB range is invalidated, and
- * all parked workers resume. */
-int vm64_txn_commit(vm64_txn_t *txn, vm64_tlb_entry_t *tlb,
-    uint64_t changed_base, uint64_t changed_len)
-{
-    size_t i;
-    if (txn == NULL || txn->workers == NULL ||
-        txn->self_index >= txn->nworkers) {
-        return -VM64_EFAULT;
+    (void)pthread_mutex_lock(&table_lock);
+    if (txn_ready(&a2_txn)) {
+        txn_release(&a2_txn);
     }
-    /* Steps 4-5: state already published by the caller; invalidate the
-     * dependent paired TLB entries across worker contexts (here: the
-     * shared table; per-thread tables repeat this loop). */
-    vm64_tlb_invalidate_range(tlb, changed_base, changed_len);
-    /* S64-R3-1: publish the new code generation before resuming peers,
-     * so any thread that slept through this mutation flushes its
-     * per-thread DBT (blocks + IBTC/RAS chaining) before executing
-     * cached code again. */
-    vm64_code_epoch_bump();
-    /* Step 6: resume. */
-    atomic_store_explicit(&txn->mutating, 0u, memory_order_release);
-    for (i = 0; i < txn->nworkers; ++i) {
-        unsigned expect = (unsigned)VM64_WORKER_PARKED;
-        (void)atomic_compare_exchange_strong_explicit(
-            &txn->workers[i].state, &expect,
-            (unsigned)VM64_WORKER_RUNNING_DBT, memory_order_seq_cst,
-            memory_order_seq_cst);
-    }
-    return 0;
+    (void)pthread_mutex_unlock(&table_lock);
 }

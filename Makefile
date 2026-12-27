@@ -61,7 +61,7 @@ $(OBJ_DIR)/%.o: src/%.S Makefile $(shell find src include -name '*.h')
 $(BUILD_DIR):
 	mkdir -p $@
 
-check: build check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-ppoll-sig check-delay check-windows check-proc-exe ## Build plus all Phase 0 gates
+check: build check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-ppoll-sig check-delay check-windows check-proc-exe check-quiescence ## Build plus all Phase 0 gates
 
 check-line-limits: ## Fail if any src/include/tests .c/.h/.S exceeds 900 lines
 	@dirs="src"; test -d include && dirs="$$dirs include"; test -d tests && dirs="$$dirs tests"; \
@@ -111,11 +111,8 @@ help: ## Show available targets
 
 DARWIN_CC ?= clang
 DARWIN_TARGET ?= arm64-apple-macos13
-# Frozen host-contract TUs carry Linux-only static helpers that are dead
-# code on Darwin; keep them warnings (not errors) without touching the
-# files or weakening -Werror elsewhere.
 DARWIN_CFLAGS := -O2 -std=c11 -Werror -Werror=vla -pedantic -Wall -Wextra \
-	-D_DARWIN_C_SOURCE -Wno-error=unused-function
+	-D_DARWIN_C_SOURCE
 DARWIN_CPPFLAGS := -Isrc -Iinclude
 DARWIN_OBJ_DIR := $(BUILD_DIR)/darwin-obj
 DARWIN_BIN := $(BUILD_DIR)/sparc64rt-darwin-arm64
@@ -242,6 +239,12 @@ check-ppoll-sig: $(PPOLL_SIG_OBJS) ## Build and run the ppoll/pselect6 temporary
 	else \
 		echo "check-ppoll-sig: needs an aarch64 host to run, pass"; \
 	fi
+
+.PHONY: check-quiescence
+check-quiescence: $(PPOLL_SIG_OBJS) ## Require peer parking before VM mutations
+	$(PPOLL_SIG_CC) tests/test_quiescence.c $(PPOLL_SIG_OBJS) \
+		-o $(BUILD_DIR)/test_quiescence -pthread
+	./$(BUILD_DIR)/test_quiescence
 
 .PHONY: check-delay check-windows check-proc-exe
 check-proc-exe: $(PPOLL_SIG_OBJS) ## Check stat and lstat on the guest executable link

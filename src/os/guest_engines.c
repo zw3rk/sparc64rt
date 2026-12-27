@@ -22,10 +22,6 @@
 #include "os/guest_run_priv.h"
 #include "vm/vm64.h"
 
-/* Active quiescence worker table (src/vm/vm64.c); local externs keep
- * this TU off the shared headers, matching guest_run_sysmem.c. */
-extern int vm64_worker_register(void);
-extern void vm64_worker_unregister(void);
 #include "os/sync_sig.h"
 #include "os/syscalls_min.h"
 #include "os/syscalls_sig.h"
@@ -384,7 +380,7 @@ void *sparc64_thread_entry(void *arg)
      * worker lifetime, so a concurrent prepare preempts (or parks)
      * this thread instead of missing it. S64-R3-5: on exhaustion
      * refuse to run guest code unregistered (no preemption). */
-    if (vm64_worker_register() != 0) {
+    if (vm64_worker_register_parked() != 0) {
         vm64_worker_unregister();
         sparc64_thread_entry_done(slot, 1L);
         return NULL;

@@ -170,10 +170,12 @@ static sparc64_thread_t *thr_find(sparc64_ctx_t *ctx)
 void sparc64_thread_big_lock(void)
 {
     (void)pthread_mutex_lock(&thr_big_lock);
+    vm64_worker_resume();
 }
 
 void sparc64_thread_big_unlock(void)
 {
+    vm64_worker_park();
     (void)pthread_mutex_unlock(&thr_big_lock);
 }
 
@@ -213,14 +215,10 @@ static unsigned thr_live_locked(void)
     return n;
 }
 
-/* ---- shared-mapping host pointer ---------------------------------------- */
-
-/* Resolve [va, va+size) to a host pointer on the shared mapping.
- * Single page only (atomics/futex words never cross one); NULL when
- * anything is off. A later mapping change is the caller's documented
- * race (futex re-resolves after every sleep chunk). */
+/* Return the single-page host pointer and, for futex waits, the
+ * backing to retain before acknowledging PARKED and dropping the lock. */
 static void *thr_resolve(void *mc, uint64_t va, size_t size,
-    unsigned int perm)
+    unsigned int perm, sparc64_backing_t **out)
 {
     guest_state_t *g = (guest_state_t *)mc;
     uint64_t base;
@@ -252,6 +250,7 @@ static void *thr_resolve(void *mc, uint64_t va, size_t size,
     if (backing == NULL || backing->bus_fault || backing->bytes == NULL) {
         return NULL;
     }
+    if (out != NULL) { *out = backing; }
     return backing->bytes + off;
 }
 
@@ -389,6 +388,7 @@ static long thr_futex_wait(sparc64_ctx_t *ctx,
     }
     for (;;) {
         void *hp;
+        sparc64_backing_t *backing;
         long hrc;
         uint64_t epoch_before;
         if (sparc64_threads_group_exiting(NULL)) {
@@ -397,7 +397,7 @@ static long thr_futex_wait(sparc64_ctx_t *ctx,
         if ((uaddr & UINT64_C(3)) != UINT64_C(0)) {
             return -EINVAL;
         }
-        hp = thr_resolve(mem->context, uaddr, 4U, SPARC64_MEM_READ);
+        hp = thr_resolve(mem->context, uaddr, 4U, SPARC64_MEM_READ, &backing);
         if (hp == NULL) {
             return -EFAULT;
         }
@@ -421,9 +421,13 @@ static long thr_futex_wait(sparc64_ctx_t *ctx,
             tp = &remain;
         }
 #if defined(__linux__) && defined(SYS_futex)
+        if (!sparc64_backing_retain(backing)) {
+            return -EAGAIN;
+        }
         sparc64_thread_big_unlock();
         hrc = thr_host_futex(hp, cmd | flags, host_val, tp, NULL, bitset);
         sparc64_thread_big_lock();
+        sparc64_backing_release(backing);
 #elif defined(__APPLE__) && defined(__aarch64__)
         /* S64-R3-4: the Darwin callee pins the backing under the held
          * lock and re-acquires before returning. */
@@ -508,7 +512,7 @@ long sparc64_thread_futex(sparc64_ctx_t *ctx, const sparc64_syscall_mem_t *mem,
         if ((uaddr & UINT64_C(3)) != UINT64_C(0)) {
             return -EINVAL;
         }
-        hp = thr_resolve(mem->context, uaddr, 4U, SPARC64_MEM_READ);
+        hp = thr_resolve(mem->context, uaddr, 4U, SPARC64_MEM_READ, NULL);
         if (hp == NULL) {
             return -EFAULT;
         }
@@ -760,7 +764,7 @@ void sparc64_thread_entry_done(sparc64_thread_t *slot, long status)
     (void)pthread_mutex_lock(&thr_table_lock);
     if (slot->ctid_va != UINT64_C(0) && ops != NULL) {
         void *hp = thr_resolve(slot->space_ctx, slot->ctid_va, 4U,
-            SPARC64_MEM_READ);
+            SPARC64_MEM_READ, NULL);
         if (thr_write_u32(ops, slot->ctid_va, 0U) == 0 && hp != NULL) {
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #if defined(__linux__) && defined(SYS_futex)
@@ -861,7 +865,7 @@ bool sparc64_threads_try_host_atomic(sparc64_cpu_t *cpu, void *mc,
     if (size > 1U && (va & (uint64_t)(size - 1U)) != UINT64_C(0)) {
         return false;
     }
-    hp = thr_resolve(mc, va, size, SPARC64_MEM_WRITE);
+    hp = thr_resolve(mc, va, size, SPARC64_MEM_WRITE, NULL);
     if (hp == NULL) {
         return false;
     }

@@ -139,6 +139,7 @@ static int translator_digest(const char *argv0, uint8_t out[32])
     return 0;
 }
 
+#if defined(__linux__)
 static const char *fs_name(unsigned long magic, char *buf, size_t cap)
 {
     if (magic == (unsigned long)0xef53UL) {
@@ -156,6 +157,7 @@ static const char *fs_name(unsigned long magic, char *buf, size_t cap)
     (void)snprintf(buf, cap, "fs-magic-0x%lx", magic);
     return buf;
 }
+#endif
 
 static void cache_status(sparc64_host_cache_t *out, const char *status,
     const char *reason)

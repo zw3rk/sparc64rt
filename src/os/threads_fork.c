@@ -22,6 +22,7 @@
 
 #include "core/cpu.h"
 #include "os/threads.h"
+#include "vm/vm64.h"
 
 /* Table lock (moved here from threads.c for the 900-line limit;
  * declared in os/threads.h). All table users serialize on it. */
@@ -33,6 +34,11 @@ void sparc64_threads_note_fork_child(sparc64_ctx_t *ctx, void *space_ctx)
     int kept = 0;
     if (ctx == NULL) {
         return;
+    }
+    /* Only the caller survived. Rejoin with its new platform ID before
+     * the child executes guest code, even if it clones before mapping. */
+    if (vm64_worker_register() != 0) {
+        _exit(1);
     }
     for (i = 0U; i < THR_MAX_THREADS; i++) {
         if (thr_table[i].used && thr_table[i].ctx_ref == ctx) {
@@ -89,15 +95,18 @@ int sparc64_threads_has_live_peers(sparc64_ctx_t *ctx)
 static void thr_atfork_prepare(void)
 {
     (void)pthread_mutex_lock(&thr_table_lock);
+    vm64_workers_fork_prepare();
 }
 
 static void thr_atfork_parent(void)
 {
+    vm64_workers_fork_finish(false);
     (void)pthread_mutex_unlock(&thr_table_lock);
 }
 
 static void thr_atfork_child(void)
 {
+    vm64_workers_fork_finish(true);
     (void)pthread_mutex_unlock(&thr_table_lock);
 }
 
