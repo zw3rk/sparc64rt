@@ -522,18 +522,23 @@ static bool e_emit_jmpl_ret(sparc64_emit_ctx_t *ec, const sparc64_dec_t *d,
     e_ld64(b, ES0, d->rs1);
     e_src2(b, ES1, d);
     sb_add_reg(b, true, false, ES0, ES0, ES1);
-    /* A1: stash the pre-effect target (dispatcher delay replay). */
-    sb_mov_imm64(b, ES2, (uint64_t)(uintptr_t)&sparc64_dbt_cti_target);
-    sb_ldst_imm(b, false, true, ES0, ES2, 0U);
+    /* Save the target before the link write or window rotation changes
+     * its operands. Any faultable operation can return directly to the
+     * trampoline, so the target must never live on the host stack. */
+    sb_ldst_imm(b, false, true, ES0, ECTX, SPARC64_CTX_NPC_OFFSET);
     sb_ubfm(b, false, ES1, ES0, 0U, 1U);
     p_misaligned = sb_cbz_placeholder(b, false, true, ES1);
-    if (!is_ret) {
-        sb_mov_imm64(b, ES1, ec->pc);
+    sb_mov_imm64(b, ES1, ec->pc);
+    if (is_ret) {
+        /* Until the fill succeeds a fault belongs to RETURN itself. */
+        sb_ldst_imm(b, false, true, ES1, ECTX, SPARC64_CTX_PC_OFFSET);
+        if (!e_emit_win(ec, &(sparc64_dec_t){ 0 }, false)) {
+            return false;
+        }
+        sb_mov_imm64(b, ES1, ec->pc + 4U);
+        sb_ldst_imm(b, false, true, ES1, ECTX, SPARC64_CTX_PC_OFFSET);
+    } else {
         e_st64(b, d->rd, ES1);
-    }
-    sb_push64(b, ES0);
-    if (is_ret && !e_emit_win(ec, &(sparc64_dec_t){ 0 }, false)) {
-        return false;
     }
     if (!sparc64_emit_delay(ec)) {
         return false;
@@ -541,8 +546,7 @@ static bool e_emit_jmpl_ret(sparc64_emit_ctx_t *ec, const sparc64_dec_t *d,
     if (!is_ret && d->rd == SPARC64_O7) {
         b->is_call = true;
     }
-    sb_pop64(b, ES0);
-    sb_mov_reg(b, true, EPC, ES0);
+    sb_ldst_imm(b, true, true, EPC, ECTX, SPARC64_CTX_NPC_OFFSET);
     sb_mov_imm32(b, ERSN, SPARC64_EXIT_BRANCH);
     sb_ret(b);
     sb_patch_cb(b, p_misaligned, b->count);

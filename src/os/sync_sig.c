@@ -528,12 +528,6 @@ int sparc64_sync_sig_deliver(sparc64_ctx_t *ctx,
     if (!sig_bit(signo)) {
         return -1;
     }
-    handler = sync_handler[(unsigned)signo];
-    restorer = sync_restorer[(unsigned)signo];
-    if (handler == UINT64_C(0) || handler == UINT64_C(1)) {
-        return -1;
-    }
-    st = sync_resolve(ctx);
     /* ILLEGAL-caused traps refine from the raw word (32-bit): integer
      * divide forms become SIGFPE, trap instructions SIGTRAP, and FPOP1/2
      * with FSR.ftt == IEEE_754_exception become SIGFPE with the FLT*
@@ -551,16 +545,18 @@ int sparc64_sync_sig_deliver(sparc64_ctx_t *ctx,
             code = sync_fpe_code_for_cexc(
                 (unsigned)(ctx->fsr & UINT64_C(0x1F)));
         }
-        handler = sync_handler[(unsigned)signo];
-        restorer = sync_restorer[(unsigned)signo];
-        if (handler == UINT64_C(0) || handler == UINT64_C(1)) {
-            return -1;
-        }
         if (signo == (int)SPARC64_SIG_FPE ||
             signo == (int)SPARC64_SIG_TRAP) {
             fault_addr = ctx->pc;
         }
     }
+    /* Only the final signal's disposition controls delivery. */
+    handler = sync_handler[(unsigned)signo];
+    restorer = sync_restorer[(unsigned)signo];
+    if (handler == UINT64_C(0) || handler == UINT64_C(1)) {
+        return -1;
+    }
+    st = sync_resolve(ctx);
     /* Synchronous trap signals name the faulting pc (the oracle shows
      * si_addr == tpc for ILL/FPE/TRAP); memory faults name the VA. */
     if (signo == (int)SPARC64_SIG_ILL) {

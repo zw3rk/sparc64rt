@@ -317,10 +317,6 @@ fail:
     return NULL;
 }
 
-/* RC-U4 A1 continuation: pre-effect JMPL/RETURN target stashed by an
- * emitted fragment (zero until first stash; read for JMPL/RETURN dst). */
-uint64_t sparc64_dbt_cti_target = UINT64_C(0);
-
 /* Delay-slot fault continuation (RC-U4 A1): a Soft-TLB miss inside a
  * CTI delay slot reports exit_dest at the CTI (the precise fault PC)
  * while the replayed instruction lives at dst + 4. Replaying the CTI
@@ -358,8 +354,9 @@ static bool dbt_delay_continuation(const sparc64_mem_ops_t *mem, void *mc,
          * read post-CTI state: the JMPL rd write has committed (wrong
          * when rd aliases rs1/rs2) and RETURN has restored the window
          * (windowed operands now address the wrong set). */
-        target = sparc64_dbt_cti_target;
-        if ((target & UINT64_C(3)) != UINT64_C(0)) {
+        target = ctx->npc;
+        if ((target & UINT64_C(3)) != UINT64_C(0) ||
+            (d.cls == SPARC64_ICLS_RETURN && ctx->pc == dst)) {
             return false;
         }
         break;
@@ -578,7 +575,9 @@ sparc64_step_result_t sparc64_dbt_step_one(sparc64_dbt_t *dbt,
     uint64_t pc = ctx->pc, span = 4U;
     sparc64_dec_t d;
     const void *code;
-    if (dbt == NULL) return sparc64_step(ctx, mem, mc);
+    if (dbt == NULL || ctx->npc != pc + 4U) {
+        return sparc64_step(ctx, mem, mc);
+    }
     dbt_publish_chain(dbt);
     if (!dbt_fetch_classify(mem, mc, pc, &d)) {
         sparc64_step_result_t fail;
@@ -704,6 +703,15 @@ sparc64_step_result_t sparc64_dbt_run(sparc64_ctx_t *ctx,
         const sparc64_dbt_block_t *b;
         sparc64_step_result_t fail;
         uint32_t i;
+        /* Blocks assume a sequential nPC, unlike nested transfers and
+         * signal returns that resume in a pending delay slot. */
+        if (ctx->npc != ctx->pc + 4U) {
+            sparc64_step_result_t r = sparc64_step(ctx, mem, mc);
+            if (r.kind != SPARC64_STEP_CONTINUE) {
+                return r;
+            }
+            continue;
+        }
         (void)dbt_publish(dbt);
         b = dbt_ibtc_probe(dbt, ctx->pc);
         if (b == NULL) {

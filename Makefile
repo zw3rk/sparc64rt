@@ -61,7 +61,7 @@ $(OBJ_DIR)/%.o: src/%.S Makefile $(shell find src include -name '*.h')
 $(BUILD_DIR):
 	mkdir -p $@
 
-check: build check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-ppoll-sig ## Build plus all Phase 0 gates
+check: build check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-ppoll-sig check-delay ## Build plus all Phase 0 gates
 
 check-line-limits: ## Fail if any src/include/tests .c/.h/.S exceeds 900 lines
 	@dirs="src"; test -d include && dirs="$$dirs include"; test -d tests && dirs="$$dirs tests"; \
@@ -242,5 +242,11 @@ check-ppoll-sig: $(PPOLL_SIG_OBJS) ## Build and run the ppoll/pselect6 temporary
 	else \
 		echo "check-ppoll-sig: needs an aarch64 host to run, pass"; \
 	fi
+
+.PHONY: check-delay
+check-delay: $(PPOLL_SIG_OBJS) ## Run native JMPL/RETURN faults and nested transfers
+	$(PPOLL_SIG_CC) tests/test_delay.c tests/delay_sp.S $(PPOLL_SIG_OBJS) \
+		-o $(BUILD_DIR)/test_delay
+	./$(BUILD_DIR)/test_delay
 
 test: check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-r3 check-r4 check-r3-darwin check-r7 check-r1316 check-ppoll-sig ## Host-side gates with -Werror (no cross toolchain needed)
