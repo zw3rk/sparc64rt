@@ -150,6 +150,20 @@ static long sys_stat_path(const sparc64_syscall_mem_t *mem, const char *path,
         if (exe == NULL) {
             return -ENOENT;
         }
+        if ((host_flags & AT_SYMLINK_NOFOLLOW) != 0) {
+            /* The synthetic proc link belongs to this process. Linux
+             * reports a zero size even when readlink yields a path.
+             * Do not look up the target: it may have been unlinked. */
+            memset(&h, 0, sizeof(h));
+            h.st_mode = S_IFLNK | 0777;
+            h.st_nlink = 1;
+            h.st_ino = (ino_t)getpid();
+            h.st_uid = geteuid();
+            h.st_gid = getegid();
+            h.st_blksize = 1024;
+            return is64 ? store_stat64(mem, buf_va, &h) :
+                store_stat(mem, buf_va, &h);
+        }
         path = exe;
     } else if (strcmp(path, "/proc/self") == 0 ||
             strncmp(path, "/proc/self/", 11U) == 0) {

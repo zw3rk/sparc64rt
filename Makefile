@@ -61,7 +61,7 @@ $(OBJ_DIR)/%.o: src/%.S Makefile $(shell find src include -name '*.h')
 $(BUILD_DIR):
 	mkdir -p $@
 
-check: build check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-ppoll-sig check-delay check-windows ## Build plus all Phase 0 gates
+check: build check-line-limits check-abi-invariants check-thr-granule check-rc-u2 check-ppoll-sig check-delay check-windows check-proc-exe ## Build plus all Phase 0 gates
 
 check-line-limits: ## Fail if any src/include/tests .c/.h/.S exceeds 900 lines
 	@dirs="src"; test -d include && dirs="$$dirs include"; test -d tests && dirs="$$dirs tests"; \
@@ -243,7 +243,11 @@ check-ppoll-sig: $(PPOLL_SIG_OBJS) ## Build and run the ppoll/pselect6 temporary
 		echo "check-ppoll-sig: needs an aarch64 host to run, pass"; \
 	fi
 
-.PHONY: check-delay check-windows
+.PHONY: check-delay check-windows check-proc-exe
+check-proc-exe: $(PPOLL_SIG_OBJS) ## Check stat and lstat on the guest executable link
+	$(PPOLL_SIG_CC) tests/test_proc_exe.c $(PPOLL_SIG_OBJS) -o $(BUILD_DIR)/test_proc_exe
+	./$(BUILD_DIR)/test_proc_exe
+
 check-windows: $(PPOLL_SIG_OBJS) ## Verify V9 window rotation, reuse and signal ABI
 	$(PPOLL_SIG_CC) tests/test_windows.c $(PPOLL_SIG_OBJS) -o $(BUILD_DIR)/test_windows
 	./$(BUILD_DIR)/test_windows
